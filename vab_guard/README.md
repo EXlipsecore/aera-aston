@@ -1,9 +1,11 @@
 # vab_guard
 
-Protective-only port of the guard used in the sibling
-`android_device_oneplus_aston-AERA` tree. Runs once, before vendor kernel
-modules are loaded (see `beforemodules.sh`), and does exactly two things,
-both purely defensive:
+`aston-vab-guard` runs in two distinct modes with very different risk
+profiles. Read both sections before changing either.
+
+## Bare mode (every boot, via `beforemodules.sh`, before module loading)
+
+Purely defensive, never writes to super's partition table:
 
 1. **Unmerged Virtual A/B shield** - if the target slot has an OTA snapshot
    that never finished merging, the slot's dynamic partitions are replaced
@@ -14,35 +16,71 @@ both purely defensive:
    recovery kernel's own `uname -r`. If they don't match (e.g. you switched
    to a ROM built against a different kernel than AERA's prebuilt kernel),
    those partitions are shielded with a zeroed loop device *before* AERA's
-   module loader gets a chance to `insmod` anything from them. A mismatched
-   `.ko` loaded into the wrong kernel can crash the kernel itself, not just
-   fail cleanly in userspace - this prevents that attempt from happening at
-   all. The practical effect is a safe fallback (no GPU acceleration /
-   `libEGL_adreno.so` disabled) instead of a kernel panic.
+   module loader gets a chance to `insmod` anything from them. The
+   practical effect is a safe fallback (no GPU acceleration) instead of a
+   kernel panic.
 
 Both actions only ever *replace a partition's view* with zeroed loop
-content - they never touch super's partition table - so this is safe to run
-unconditionally on every boot, regardless of what state super or the
-installed ROM is in.
+content - never touch super's partition table - so this is safe to run
+unconditionally on every boot regardless of what state super is in.
 
-## Deliberately not included here
+## `--precreate-oplus` (only from `pre_rom_flash.sh`, only on a detected stock flash)
 
-The sibling tree also has an `EnsureOplusSuperStubs()` feature that
-auto-creates `my_company`/`my_preload` stub partitions for stock
-OxygenOS/ColorOS installs by rewriting super's LP metadata, and runs it
-*unconditionally on every plain boot* (via `beforemodules.sh` with no
-arguments). That read-modify-write of super metadata, run unconditionally
-regardless of super's actual state, was identified as the likely cause of
-reproducible black-screen/EDL bricks when super was empty, partial, or
-left over from a different ROM (e.g. right after `fastboot wipe-super`, or
-switching between custom ROMs).
+Stock OxygenOS/ColorOS full OTAs can omit `my_company` and `my_preload`
+from `payload.bin` while the stock ROM's own `fstab.qcom` still mounts both
+*without* `nofail`. If a device was running a custom ROM whose super never
+had those partitions, a plain custom-ROM-to-stock transition can leave the
+stock ROM's own first-stage init stalled waiting on partitions that don't
+exist. `EnsureOplusSuperStubs()` writes small placeholder EROFS partitions
+into super so they exist.
 
-This tree does not port that function. If/when Oplus stub support is
-needed:
-- it must only run from an explicit "flash stock ROM" action
-  (`pre_rom_flash.sh`), never from a bare/boot-time invocation;
-- it must validate the super block's actual on-disk size (`BLKGETSIZE64`)
-  against what the rebuilt metadata assumes before calling
-  `UpdatePartitionTable()`, and abort instead of writing if they disagree
-  or if the existing metadata doesn't round-trip cleanly through
-  `ReadMetadata()` first.
+This is the only operation anywhere in this binary that writes to super's
+LP metadata, so it is deliberately gated hard and bails (does nothing) if
+any of the following aren't true:
+
+- invoked with exactly `--precreate-oplus` (never from bare/boot-time mode)
+- no pending/unmerged VAB OTA
+- super's on-disk size (`BLKGETSIZE64`) is plausible (>= 256 MiB) and
+  agrees with what its own LP metadata geometry claims, within 16 MiB
+- super's existing LP metadata parses cleanly via `MetadataBuilder`/
+  `ReadMetadata` - an empty, partial, or unrecognized super is left alone
+  rather than guessed at
+- a `my_product<slot>` partition already exists with nonzero size, i.e.
+  this only acts on a super that already looks like a real, populated
+  layout, not a blank one
+- the prebuilt stub image (`/system/etc/oplus_my_company.img` /
+  `oplus_my_preload.img`) exists and is exactly the expected size
+- **the device reports an unlocked verified-boot state**
+  (`ro.boot.verifiedbootstate=orange` and
+  `ro.boot.vbmeta.device_state=unlocked`) - see caveat below
+
+## Known, unresolved caveat - read before relying on this
+
+The stub images built by the `aston_oplus_stub_c_gen`/`aston_oplus_stub_p_gen`
+genrules in the top-level `Android.bp` are AVB-footed with this tree's own
+`security/testkey_rsa2048.pem`, **not** Oplus's real production signing
+key (which is not available here). The footer exists so the partitions have
+a structurally valid AVB descriptor, not because it is expected to validate
+against Oplus's real vbmeta chain.
+
+This is why the verified-boot-state check above exists: on the unlocked/
+orange-state devices AERA already targets (bootloader unlocked, vbmeta
+verification disabled - the normal state for any device capable of running
+a third-party recovery or custom ROM) AVB signature mismatches on
+individual partitions are not enforced, so the wrong signing key is not
+expected to matter in practice. On a locked/verified boot chain, a
+wrong-key-signed partition would very likely fail verification and the
+guard refuses to run at all rather than risk that.
+
+**This entire code path is unverified on real hardware.** It is believed
+correct based on reading `liblp`/AVB/first-stage-mount semantics, not
+confirmed by an actual stock-ROM flash and boot. Treat it as "should help,
+gated to fail safe if its assumptions are wrong" rather than "guaranteed
+to work."
+
+`pre_rom_flash.sh`'s stock-payload detection (`grep` for the `my_product`
+marker in the first 2 MiB of the file) assumes it is invoked by AERA's
+recovery core with the flash target's path as `$1`. That invocation itself
+lives outside this device tree (in the recovery core, not here) and has
+not been inspected as part of this change - only the device-tree side of
+the hook has been verified to exist and parse correctly.
