@@ -138,7 +138,14 @@ PRODUCT_PACKAGES += \
 
 # Hosts the stock AGM/PAL implementation from the installed vendor partition
 PRODUCT_PACKAGES += \
-    aera-audio-service
+    aera-audio-service \
+    aera-audio-bridge
+
+# Shields a mismatched vendor/vendor_dlkm (wrong kernel ABI) from being
+# insmod'd into AERA's recovery kernel, and shields unmerged VAB OTA
+# snapshots. See vab_guard/README.md.
+PRODUCT_PACKAGES += \
+    aston-vab-guard
 
 # Partition & OTA utilities
 PRODUCT_PACKAGES += \

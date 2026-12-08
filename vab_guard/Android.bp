@@ -1,0 +1,18 @@
+// Copyright (C) 2026 AERA Recovery Project contributors
+// SPDX-License-Identifier: Apache-2.0
+
+cc_binary {
+    name: "aston-vab-guard",
+    recovery: true,
+    srcs: ["aston_vab_guard.cpp"],
+    cpp_std: "c++17",
+    shared_libs: [
+        "libbase",
+        "libdm",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
