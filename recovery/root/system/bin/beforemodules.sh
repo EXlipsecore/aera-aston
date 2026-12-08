@@ -1,6 +1,11 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+# Shield unmerged VAB snapshots and ABI-mismatched vendor/vendor_dlkm kernel
+# modules before the module loader gets a chance to insmod anything from
+# them. See vab_guard/README.md.
+[ -x /system/bin/aston-vab-guard ] && /system/bin/aston-vab-guard
+
 for w in /sys/bus/platform/drivers/msm_watchdog/*/disable /sys/devices/platform/soc/*.qcom,wdt/disable; do
     [ -w "$w" ] && printf '1' > "$w" 2>/dev/null
 done
