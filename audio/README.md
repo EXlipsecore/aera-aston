@@ -92,12 +92,45 @@ so there is no reference configuration to copy. What they do confirm:
   through the stock vendor mount is correct.
 - aston super is 16642998272 bytes, matching `BOARD_SUPER_PARTITION_SIZE` here.
 
-## Still open
+## Plugin bridge
 
-The plugin bridge (`aera_audio_bridge.cpp` in the OnePlus 13 tree) is not
-ported. That is the socket the browser and media UIDs connect to. Without it
-the AGM backend can register but nothing routes audio into it.
+`aston_audio_bridge.cpp` (built as `aera-audio-bridge`) is now ported from
+the OnePlus 13 (dodge) tree's `aera_audio_bridge.cpp`. This is the local
+socket (`aera-browser-audio-v1`) that the AERA Media/Gallery and Browser
+plugins connect to and stream fixed-format PCM (48kHz/stereo/16-bit) into;
+without it the AGM backend can register fine but nothing routes audio into
+it, which is exactly why video/audio played no sound before this.
 
-Its `agmplay -i` device name is `MI2S-LPAIF-RX-SECONDARY` on the OnePlus 13.
-That value has to be read from aston's own `/vendor/etc/mixer_paths*.xml`
-before the bridge is wired up, otherwise playback fails without an error.
+### Still open: the AGM interface name
+
+Dodge hardcodes `agmplay -i MI2S-LPAIF-RX-SECONDARY`, but that is an
+OnePlus 13 (SM8750) backend name — aston is a different SoC (SM8550 /
+kalama) with its own audio graph, so that string is very likely wrong here
+and has **not** been verified against a real unit.
+
+Instead of guessing (which the project's own notes warn "fails without an
+error"), this bridge reads the interface name at runtime from:
+
+```
+/vendor/etc/aera-audio-interface.txt
+```
+
+on the installed ROM (one line, no trailing newline). If that file is
+missing or empty, the bridge logs a clear message and refuses to start a
+player instead of silently doing nothing indistinguishable from a working
+but muted stream.
+
+To find the correct value on a real aston device, pull the audio config off
+a booted ROM and look for the backend/device name the speaker playback path
+binds to:
+
+```
+adb shell su -c 'cat /vendor/etc/audio_platform_info*.xml' | grep -i -A2 rx
+adb shell su -c 'cat /vendor/etc/mixer_paths*.xml' | grep -i speaker
+```
+
+Then write that value with no trailing newline to
+`/vendor/etc/aera-audio-interface.txt` on the ROM aston-AERA will run on top
+of, and re-test. Once a value is confirmed working, it should be baked into
+the ROM's vendor image (or shipped as a recovery-side override) so testers
+don't have to repeat this step.
