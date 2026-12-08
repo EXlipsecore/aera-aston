@@ -142,10 +142,15 @@ PRODUCT_PACKAGES += \
     aera-audio-bridge
 
 # Shields a mismatched vendor/vendor_dlkm (wrong kernel ABI) from being
-# insmod'd into AERA's recovery kernel, and shields unmerged VAB OTA
-# snapshots. See vab_guard/README.md.
+# insmod'd into AERA's recovery kernel, shields unmerged VAB OTA snapshots,
+# and (only when an explicit stock-ROM flash is detected, see
+# pre_rom_flash.sh) ensures the my_company/my_preload stub images exist in
+# super so a stock OxygenOS/ColorOS first boot doesn't stall waiting on
+# partitions a custom-ROM super never had. See vab_guard/README.md.
 PRODUCT_PACKAGES += \
-    aston-vab-guard
+    aston-vab-guard \
+    aston_oplus_stub_c.recovery \
+    aston_oplus_stub_p.recovery
 
 # Partition & OTA utilities
 PRODUCT_PACKAGES += \

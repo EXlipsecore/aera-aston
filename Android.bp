@@ -8,6 +8,64 @@
 soong_namespace {
 }
 
+// Stock OxygenOS / ColorOS full OTAs omit my_company and my_preload from
+// payload.bin while stock fstab.qcom still mounts both without nofail,
+// so a bare custom-ROM-to-stock transition can leave the stock first-stage
+// init waiting on partitions that don't exist. These are empty, inert
+// EROFS+AVB stub images (no code, just a build.prop marking them "empty")
+// aston-vab-guard can write into super so the partitions exist with valid
+// content when that specific transition is detected. See vab_guard/README.md
+// for the exact trigger condition and the verified-boot safety gate.
+genrule {
+    name: "aston_oplus_stub_c_gen",
+    tools: [
+        "mkfs.erofs",
+        "avbtool",
+        "fec",
+    ],
+    srcs: ["security/testkey_rsa2048.pem"],
+    out: ["oplus_my_company.img"],
+    cmd: "export PATH=\"$$(dirname $(location fec)):$$PATH\" && " +
+        "rm -rf $(genDir)/d && mkdir -p $(genDir)/d/app $(genDir)/d/lib $(genDir)/d/lib64 $(genDir)/d/overlay $(genDir)/d/priv-app && " +
+        "printf 'ro.oplus.image.my_company.type=empty\\nro.oplus.image.my_company.version=version_stub.aera\\n' > $(genDir)/d/build.prop && " +
+        "printf '/ u:object_r:system_file:s0\\n/overlay(/.*)? u:object_r:vendor_overlay_file:s0\\n/.* u:object_r:system_file:s0\\n' > $(genDir)/fc && " +
+        "$(location mkfs.erofs) -z lz4 --mount-point=/my_company --file-contexts=$(genDir)/fc $(out) $(genDir)/d >/dev/null && " +
+        "$(location avbtool) add_hashtree_footer --image $(out) --partition_size 335872 --partition_name my_company " +
+        "--hash_algorithm sha256 --key $(in) --algorithm SHA256_RSA2048",
+}
+
+prebuilt_etc {
+    name: "aston_oplus_stub_c.recovery",
+    src: ":aston_oplus_stub_c_gen",
+    filename: "oplus_my_company.img",
+    recovery: true,
+}
+
+genrule {
+    name: "aston_oplus_stub_p_gen",
+    tools: [
+        "mkfs.erofs",
+        "avbtool",
+        "fec",
+    ],
+    srcs: ["security/testkey_rsa2048.pem"],
+    out: ["oplus_my_preload.img"],
+    cmd: "export PATH=\"$$(dirname $(location fec)):$$PATH\" && " +
+        "rm -rf $(genDir)/d && mkdir -p $(genDir)/d/app $(genDir)/d/lib $(genDir)/d/lib64 $(genDir)/d/overlay $(genDir)/d/priv-app && " +
+        "printf 'ro.oplus.image.my_preload.type=empty\\nro.oplus.image.my_preload.version=version_stub.aera\\n' > $(genDir)/d/build.prop && " +
+        "printf '/ u:object_r:system_file:s0\\n/overlay(/.*)? u:object_r:vendor_overlay_file:s0\\n/.* u:object_r:system_file:s0\\n' > $(genDir)/fc && " +
+        "$(location mkfs.erofs) -z lz4 --mount-point=/my_preload --file-contexts=$(genDir)/fc $(out) $(genDir)/d >/dev/null && " +
+        "$(location avbtool) add_hashtree_footer --image $(out) --partition_size 335872 --partition_name my_preload " +
+        "--hash_algorithm sha256 --key $(in) --algorithm SHA256_RSA2048",
+}
+
+prebuilt_etc {
+    name: "aston_oplus_stub_p.recovery",
+    src: ":aston_oplus_stub_p_gen",
+    filename: "oplus_my_preload.img",
+    recovery: true,
+}
+
 prebuilt_root {
     name: "aston_file_contexts.recovery",
     src: ":file_contexts.concat.tmp",

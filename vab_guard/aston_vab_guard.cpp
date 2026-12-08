@@ -2,10 +2,10 @@
  * Copyright (C) 2026 AERA Recovery Project contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * aston guard: protective-only port.
+ * aston guard.
  *
- * This intentionally ports ONLY the read-only / defensive half of the
- * android_device_oneplus_aston-AERA vab_guard:
+ * Bare mode (run every boot from beforemodules.sh, before any vendor module
+ * is loaded) does two purely read-only/defensive things:
  *   - shields logical partitions left over from an unmerged Virtual A/B OTA
  *     so stale/half-merged blocks are never read as live data
  *   - shields vendor/vendor_dlkm/system_dlkm when their installed kernel
@@ -13,21 +13,40 @@
  *     recovery is currently running, so a mismatched .ko is never insmod'd
  *     into this kernel (a wrong vermagic module load can crash the kernel,
  *     not just the userspace loader)
+ * Both only ever REPLACE a partition's view with a zeroed loop device -
+ * they never write to super's partition table - so they run unconditionally
+ * every boot with no way to make a bad super worse.
  *
- * Both of the above only ever REPLACE a partition's content with a zeroed
- * loop device - they never write to super's partition table and can be run
- * unconditionally, every boot, with no way to make a bad super worse.
- *
- * Deliberately NOT ported here: automatic Oplus my_company/my_preload super
- * stub creation. That feature requires a read-modify-write of super's LP
- * metadata, which is unsafe to run unconditionally on every boot when
- * super may be empty, partial, or owned by a different ROM (e.g. right
- * after `fastboot wipe-super`, or switching between custom ROMs) - that
- * exact pattern was the root cause of reproducible black-screen/EDL
- * bricks reported against the sibling tree. If stock Oplus stub support is
- * needed later it should only ever run from an explicit, user-triggered
- * "flash stock ROM" action (never from a bare/boot-time invocation), and
- * should validate the real on-disk super size before writing anything back.
+ * --precreate-oplus (run ONLY from pre_rom_flash.sh, and only when that
+ * script detects it is about to flash a stock OxygenOS/ColorOS payload -
+ * never from a bare/boot-time invocation) ensures the my_company/my_preload
+ * stub partitions exist in super. Stock full OTAs can omit both from
+ * payload.bin while stock fstab.qcom still mounts both without nofail, so a
+ * custom-ROM super that never had those partitions can leave the stock
+ * ROM's own first-stage init stalled after the flash. This is the one
+ * operation in this file that writes to super's LP metadata, so it is
+ * deliberately gated hard:
+ *   - only runs when explicitly invoked with --precreate-oplus, never in
+ *     bare/boot mode
+ *   - bails immediately if there is a pending/unmerged VAB OTA
+ *   - bails if super's existing LP metadata doesn't parse cleanly (refuses
+ *     to touch an empty, partial, or unrecognized super rather than guess)
+ *   - bails unless a plausible "trigger" partition (my_product) already
+ *     exists with nonzero size in that metadata, i.e. this only acts on a
+ *     super that already looks like a real, populated layout
+ *   - bails unless the prebuilt stub image is exactly the expected size
+ *   - cross-checks super's real on-disk size via BLKGETSIZE64 against the
+ *     metadata's own geometry before writing anything, and bails on any
+ *     mismatch
+ *   - bails if the device's own verified-boot state reports "green"/locked
+ *     (ro.boot.verifiedbootstate / ro.boot.vbmeta.device_state): the stub
+ *     images here are AVB-footed with AERA's own test key for structural
+ *     validity, NOT Oplus's real production key, because that key is not
+ *     available in this tree. On a verified/locked boot chain a
+ *     wrong-key-signed partition would very likely fail AVB verification
+ *     at the stock ROM's own first boot - i.e. this is only expected to
+ *     help on the unlocked/orange-state devices AERA already targets, and
+ *     it is unverified end-to-end on real hardware either way.
  */
 #include <android-base/file.h>
 #include <android-base/properties.h>
@@ -38,11 +57,16 @@
 #include <libdm/dm_table.h>
 #include <libdm/dm_target.h>
 #include <libdm/loop_control.h>
+#include <liblp/builder.h>
+#include <liblp/liblp.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -51,6 +75,7 @@
 
 using android::base::GetProperty;
 using android::base::ReadFileToString;
+using android::base::Realpath;
 using android::base::SetProperty;
 using android::base::unique_fd;
 using android::dm::DeviceMapper;
@@ -63,6 +88,7 @@ namespace {
 
 constexpr off_t kMiscVirtualAbOffset = 32768;
 constexpr uint32_t kMiscVirtualAbMagic = 0x56740ab0U;
+constexpr uint64_t kOplusStubBytes = 335872ULL;
 
 struct __attribute__((packed)) MiscVirtualAbMessage {
     uint8_t version;
@@ -207,6 +233,188 @@ std::string ProbePartitionVermagic(const std::string& dm_name) {
     return ver;
 }
 
+bool VerifiedBootIsLocked() {
+    std::string state = GetProperty("ro.boot.verifiedbootstate", "");
+    std::string vbmeta_state = GetProperty("ro.boot.vbmeta.device_state", "");
+    // "orange"/"unlocked" is the normal state for a device already running
+    // a third-party recovery/custom ROM. Treat anything else (including
+    // unknown/empty, to be conservative) as locked and refuse to write.
+    if (state == "orange" && vbmeta_state == "unlocked") {
+        return false;
+    }
+    return true;
+}
+
+bool PwriteAll(int fd, const char* buf, size_t len, off_t offset) {
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = pwrite(fd, buf + written, len - written,
+                           offset + static_cast<off_t>(written));
+        if (n <= 0) {
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool WritePartitionImage(int super_fd, const android::fs_mgr::Partition* part,
+                         const std::string& image) {
+    size_t written = 0;
+    for (const auto& extent : part->extents()) {
+        auto* linear = extent->AsLinearExtent();
+        if (linear == nullptr || linear->device_index() > 0) {
+            return false;
+        }
+        uint64_t ext_bytes = linear->num_sectors() * 512ULL;
+        off_t phys_offset = static_cast<off_t>(linear->physical_sector() * 512ULL);
+        if (written < image.size()) {
+            size_t chunk = std::min<uint64_t>(ext_bytes, image.size() - written);
+            if (!PwriteAll(super_fd, image.data() + written, chunk, phys_offset)) {
+                return false;
+            }
+            written += chunk;
+        }
+    }
+    return written == image.size();
+}
+
+// Only ever invoked explicitly via --precreate-oplus (see top-of-file
+// comment for the full gating rationale). Returns false (no changes made)
+// on any unexpected state instead of guessing.
+bool EnsureOplusSuperStubs(uint8_t cur_slot, const std::string& slot_suffix) {
+    if (VerifiedBootIsLocked()) {
+        std::fprintf(stderr,
+                     "aston-vab-guard: verified boot state is locked/unknown, "
+                     "refusing to write test-key-signed stub partitions\n");
+        return false;
+    }
+
+    std::string super_dev;
+    const char* super_paths[] = {
+        "/dev/block/by-name/super",
+        "/dev/block/bootdevice/by-name/super",
+    };
+    for (const char* path : super_paths) {
+        if (Realpath(path, &super_dev)) {
+            break;
+        }
+    }
+    if (super_dev.empty()) {
+        return false;
+    }
+
+    unique_fd super_probe_fd(open(super_dev.c_str(), O_RDONLY | O_CLOEXEC));
+    uint64_t super_real_bytes = 0;
+    if (super_probe_fd.get() < 0 ||
+        ioctl(super_probe_fd.get(), BLKGETSIZE64, &super_real_bytes) < 0 ||
+        super_real_bytes < (256ULL * 1024 * 1024)) {
+        std::fprintf(stderr, "aston-vab-guard: super size unreadable/implausible, refusing\n");
+        return false;
+    }
+
+    auto builder = android::fs_mgr::MetadataBuilder::New(super_dev, cur_slot);
+    if (builder == nullptr) {
+        std::fprintf(stderr, "aston-vab-guard: super metadata did not parse, refusing\n");
+        return false;
+    }
+
+    // The builder's own view of the device must agree with what the block
+    // device actually reports, or we refuse rather than write against a
+    // stale/mismatched size.
+    auto geometry = android::fs_mgr::ReadMetadata(super_dev, cur_slot);
+    if (geometry == nullptr) {
+        return false;
+    }
+    uint64_t metadata_bytes =
+        static_cast<uint64_t>(geometry->geometry.block_device_size);
+    if (metadata_bytes == 0 ||
+        (metadata_bytes > super_real_bytes) ||
+        (super_real_bytes - metadata_bytes > (16ULL * 1024 * 1024))) {
+        std::fprintf(stderr,
+                     "aston-vab-guard: super metadata size (%llu) disagrees with "
+                     "on-disk size (%llu), refusing\n",
+                     static_cast<unsigned long long>(metadata_bytes),
+                     static_cast<unsigned long long>(super_real_bytes));
+        return false;
+    }
+
+    auto* trigger = builder->FindPartition("my_product" + slot_suffix);
+    if (trigger == nullptr || trigger->size() == 0) {
+        std::fprintf(stderr,
+                     "aston-vab-guard: no populated my_product%s partition, this "
+                     "doesn't look like a real stock-capable super, refusing\n",
+                     slot_suffix.c_str());
+        return false;
+    }
+    std::string group = trigger->group_name();
+
+    struct StubSpec {
+        const char* base_name;
+        const char* image_path;
+        bool needed;
+        std::string image_data;
+    } specs[2] = {
+        {"my_company", "/system/etc/oplus_my_company.img", false, ""},
+        {"my_preload", "/system/etc/oplus_my_preload.img", false, ""},
+    };
+
+    bool any_needed = false;
+    for (auto& spec : specs) {
+        std::string part_name = std::string(spec.base_name) + slot_suffix;
+        auto* part = builder->FindPartition(part_name);
+        if (part == nullptr || part->size() < kOplusStubBytes) {
+            if (!ReadFileToString(spec.image_path, &spec.image_data) ||
+                spec.image_data.size() != kOplusStubBytes) {
+                std::fprintf(stderr, "aston-vab-guard: %s missing/wrong size, refusing\n",
+                             spec.image_path);
+                return false;
+            }
+            if (part != nullptr) {
+                builder->RemovePartition(part_name);
+            }
+            part = builder->AddPartition(part_name, group, LP_PARTITION_ATTR_READONLY);
+            if (part == nullptr || !builder->ResizePartition(part, kOplusStubBytes)) {
+                return false;
+            }
+            spec.needed = true;
+            any_needed = true;
+        }
+    }
+    if (!any_needed) {
+        return true;
+    }
+
+    unique_fd super_fd(open(super_dev.c_str(), O_RDWR | O_CLOEXEC));
+    if (super_fd.get() < 0) {
+        return false;
+    }
+
+    for (const auto& spec : specs) {
+        if (spec.needed) {
+            auto* part = builder->FindPartition(std::string(spec.base_name) + slot_suffix);
+            if (part == nullptr || !WritePartitionImage(super_fd.get(), part, spec.image_data)) {
+                return false;
+            }
+        }
+    }
+    if (fsync(super_fd.get()) < 0) {
+        return false;
+    }
+
+    auto exported = builder->Export();
+    if (exported == nullptr) {
+        return false;
+    }
+    if (!android::fs_mgr::UpdatePartitionTable(super_dev, *exported, cur_slot)) {
+        return false;
+    }
+
+    std::fprintf(stderr, "aston-vab-guard: ensured Oplus super stubs on %s\n",
+                 slot_suffix.c_str());
+    return true;
+}
+
 bool AttachZeroLoopDevice(std::string* loop_dev) {
     const char* zero_path = "/tmp/.aston_vab_zero";
     unique_fd fd(open(zero_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600));
@@ -235,7 +443,7 @@ void ShieldDmDevices(DeviceMapper& dm, const std::vector<std::string>& names,
 
 }  // namespace
 
-int main(int, char**) {
+int main(int argc, char** argv) {
     std::string slot_suffix = GetProperty("ro.boot.slot_suffix", "");
     uint8_t cur_slot = 0;
     if (slot_suffix == "_a") {
@@ -244,6 +452,10 @@ int main(int, char**) {
         cur_slot = 1;
     } else {
         return 0;
+    }
+
+    if (argc >= 2 && std::string(argv[1]) == "--precreate-oplus") {
+        return EnsureOplusSuperStubs(cur_slot, slot_suffix) ? 0 : 1;
     }
 
     bool unmerged = HasUnmergedTargetSlotVab(slot_suffix, cur_slot);

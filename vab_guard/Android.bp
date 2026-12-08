@@ -8,11 +8,18 @@ cc_binary {
     cpp_std: "c++17",
     shared_libs: [
         "libbase",
+        "libcutils",
+        "liblog",
+        "liblp",
+    ],
+    static_libs: [
         "libdm",
+        "libext2_uuid",
     ],
     cflags: [
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-D_FILE_OFFSET_BITS=64",
     ],
 }
